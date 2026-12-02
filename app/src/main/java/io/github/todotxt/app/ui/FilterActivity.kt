@@ -17,6 +17,7 @@ class FilterActivity : Activity() {
     companion object {
         const val EXTRA_SORT_FIELD     = "sort_field"
         const val EXTRA_SHOW_FUTURE    = "show_future"
+        const val EXTRA_SHOW_COMPLETED = "show_completed"
         const val EXTRA_ALL_CONTEXTS   = "all_contexts"
         const val EXTRA_ALL_PROJECTS   = "all_projects"
         const val EXTRA_CONTEXTS       = "contexts"
@@ -26,6 +27,7 @@ class FilterActivity : Activity() {
 
     private lateinit var keywordEdit: EditText
     private lateinit var showFutureCheck: CheckBox
+    private lateinit var showCompletedCheck: CheckBox
     private lateinit var sortSpinner: Spinner
     private lateinit var contextsList: ListView
     private lateinit var projectsList: ListView
@@ -36,6 +38,7 @@ class FilterActivity : Activity() {
 
         keywordEdit       = findViewById(R.id.keywordEdit)
         showFutureCheck   = findViewById(R.id.showFutureCheck)
+        showCompletedCheck = findViewById(R.id.showCompletedCheck)
         sortSpinner       = findViewById(R.id.sortSpinner)
         contextsList      = findViewById(R.id.contextsList)
         projectsList      = findViewById(R.id.projectsList)
@@ -60,6 +63,7 @@ class FilterActivity : Activity() {
             intent.getStringExtra(EXTRA_SORT_FIELD) ?: SortField.PRIORITY.name
         )
         showFutureCheck.isChecked    = intent.getBooleanExtra(EXTRA_SHOW_FUTURE, false)
+        showCompletedCheck.isChecked = intent.getBooleanExtra(EXTRA_SHOW_COMPLETED, false)
         keywordEdit.setText(intent.getStringExtra(EXTRA_FILTER_TEXT) ?: "")
         sortSpinner.setSelection(currentSort.ordinal)
 
@@ -101,6 +105,7 @@ class FilterActivity : Activity() {
         setResult(RESULT_OK, Intent().apply {
             putExtra(EXTRA_SORT_FIELD,      sortField.name)
             putExtra(EXTRA_SHOW_FUTURE,     showFutureCheck.isChecked)
+            putExtra(EXTRA_SHOW_COMPLETED,  showCompletedCheck.isChecked)
             putExtra(EXTRA_CONTEXTS,        selCtx.toTypedArray())
             putExtra(EXTRA_PROJECTS,        selPrj.toTypedArray())
             putExtra(EXTRA_FILTER_TEXT,     keywordEdit.text.toString().trim())
@@ -113,6 +118,7 @@ class FilterActivity : Activity() {
         allProjects.indices.forEach { projectsList.setItemChecked(it, false) }
         keywordEdit.setText("")
         showFutureCheck.isChecked    = false
+        showCompletedCheck.isChecked = false
         sortSpinner.setSelection(0)
         apply(allContexts, allProjects)
     }

@@ -27,6 +27,9 @@
     <string name="clear_filter">Clear filter</string>
     <string name="apply_filter">Apply</string>
     <string name="show_future">Show future tasks</string>
+    <string name="undo">Undo</string>
+    <string name="undo_done">Undone</string>
+    <string name="show_completed">Show completed tasks</string>
     <string name="sort_by">Sort by</string>
     <string name="folder_label">Todo folder</string>
     <string name="folder_not_set">Not set</string>

@@ -43,6 +43,7 @@ sealed class DrawerItem
 data class DrawerNavItem(val label: String, val view: ActiveView) : DrawerItem()
 data class DrawerSectionHeader(val label: String) : DrawerItem()
 data class DrawerProjectItem(val project: String) : DrawerItem()
+data class DrawerSettingsItem(val label: String) : DrawerItem()
 
 // ── DrawerAdapter ────────────────────────────────────────────────────────────
 
@@ -89,6 +90,13 @@ class DrawerAdapter(private val context: Context) : BaseAdapter() {
                 (v as TextView).text = item.project
                 v
             }
+            is DrawerSettingsItem -> {
+                val v = convertView
+                    ?: inflater.inflate(
+                        android.R.layout.simple_list_item_activated_1, parent, false)
+                (v as TextView).text = item.label
+                v
+            }
         }
     }
 }
@@ -106,6 +114,7 @@ class MainActivity : Activity() {
         private const val REQ_INBOX_EDIT   = 6
         private const val REQ_HISTORY      = 7
         private const val REQ_OPEN_NOTE    = 8
+        private const val MAX_UNDO         = 20
     }
 
     private val todoList = TodoList()
@@ -125,6 +134,14 @@ class MainActivity : Activity() {
     // isDirty is also persisted in SharedPreferences so it survives process death.
     // Read back in loadPrefs(), written in markDirty() and saveTodoFile().
     @Volatile private var isDirty   = false
+    // Bumped by every local mutation (markDirty). A background load compares it with the value
+    // captured at start so it never overwrites edits made while the file was being read.
+    private var mutationCount = 0
+
+    // Undo history: list snapshots taken before each local mutation (newest last).
+    // lastLines is the list as it stood after the previous mutation/load.
+    private val undoStack = ArrayDeque<List<String>>()
+    private var lastLines: List<String> = emptyList()
     // Descriptive message for the next snapshot commit (set by each mutation operation).
     private var pendingCommitMessage = "Auto-save"
     // Set by onStop when a save is already in-flight; causes the in-flight save to chain
@@ -189,6 +206,7 @@ class MainActivity : Activity() {
             when (val item = drawerAdapter.getItem(position)) {
                 is DrawerNavItem     -> { switchView(item.view); closeDrawer() }
                 is DrawerProjectItem -> switchToProject(item.project)
+                is DrawerSettingsItem -> { closeDrawer(); openSettings() }
                 is DrawerSectionHeader -> { /* non-clickable — never fires */ }
             }
         }
@@ -220,23 +238,18 @@ class MainActivity : Activity() {
     }
 
     override fun onPrepareOptionsMenu(menu: Menu): Boolean {
-        menu.findItem(R.id.action_show_completed)?.icon?.alpha = if (showCompleted) 255 else 80
+        menu.findItem(R.id.action_undo)?.apply {
+            isVisible = undoStack.isNotEmpty() && activeView != ActiveView.INBOX
+        }
         return super.onPrepareOptionsMenu(menu)
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         return when (item.itemId) {
             android.R.id.home         -> { toggleDrawer(); true }
+            R.id.action_undo          -> { undoLast(); true }
             R.id.action_sync          -> { syncNow(); true }
             R.id.action_filter        -> { openFilter(); true }
-            R.id.action_show_completed -> {
-                showCompleted = !showCompleted
-                savePrefs()
-                invalidateOptionsMenu()
-                refreshList()
-                true
-            }
-            R.id.action_settings      -> { openSettings(); true }
             else -> super.onOptionsItemSelected(item)
         }
     }
@@ -276,6 +289,7 @@ class MainActivity : Activity() {
                     data.getStringExtra(FilterActivity.EXTRA_SORT_FIELD) ?: SortField.PRIORITY.name
                 )
                 showFuture     = data.getBooleanExtra(FilterActivity.EXTRA_SHOW_FUTURE, false)
+                showCompleted  = data.getBooleanExtra(FilterActivity.EXTRA_SHOW_COMPLETED, false)
                 filterContexts = data.getStringArrayExtra(FilterActivity.EXTRA_CONTEXTS)
                     ?.toSet() ?: emptySet()
                 filterProjects = data.getStringArrayExtra(FilterActivity.EXTRA_PROJECTS)
@@ -338,6 +352,7 @@ class MainActivity : Activity() {
             items += DrawerSectionHeader(getString(R.string.nav_projects_header))
             projects.forEach { items += DrawerProjectItem(it) }
         }
+        items += DrawerSettingsItem(getString(R.string.settings))
         drawerAdapter.setItems(items)
 
         // Guard: if active project no longer exists, fall back to NEXT
@@ -500,6 +515,7 @@ class MainActivity : Activity() {
             Intent(this, FilterActivity::class.java).apply {
                 putExtra(FilterActivity.EXTRA_SORT_FIELD,     sortField.name)
                 putExtra(FilterActivity.EXTRA_SHOW_FUTURE,    showFuture)
+                putExtra(FilterActivity.EXTRA_SHOW_COMPLETED, showCompleted)
                 putStringArrayListExtra(FilterActivity.EXTRA_ALL_CONTEXTS,
                     ArrayList(todoList.allContexts))
                 putStringArrayListExtra(FilterActivity.EXTRA_ALL_PROJECTS,
@@ -559,9 +575,10 @@ class MainActivity : Activity() {
             // on cached data.
             val dirtyLines = todoList.toLines()
             DebugLog.d(this, "startupSync: dirty — loading first to prime Nextcloud, then saving")
-            loadTodoFile(onLoaded = {
+            loadTodoFile(onLoaded = { applied ->
                 DebugLog.d(this, "startupSync: load succeeded — restoring dirty state and saving")
-                todoList.loadFromLines(dirtyLines)
+                // If the load was discarded, todoList already holds newer local edits.
+                if (applied) { todoList.loadFromLines(dirtyLines); resetUndoHistory() }
                 refreshList()
                 saveTodoFile(postSave = { loadTodoFile() }, commitMessage = "Startup sync")
             })
@@ -577,10 +594,11 @@ class MainActivity : Activity() {
 
     // ── File I/O ──────────────────────────────────────────────────────────
 
-    private fun loadTodoFile(onLoaded: (() -> Unit)? = null) {
+    private fun loadTodoFile(onLoaded: ((applied: Boolean) -> Unit)? = null) {
         if (isSaving) { DebugLog.d(this, "loadTodoFile: skipped — write in flight"); return }
         if (isLoading) { DebugLog.d(this, "loadTodoFile: already in flight"); return }
         isLoading = true
+        val mutationAtStart = mutationCount
         if (prefs.getString(Prefs.TREE_URI, null) == null) {
             DebugLog.d(this, "loadTodoFile: no tree URI")
             isLoading = false
@@ -608,13 +626,21 @@ class MainActivity : Activity() {
                 // call cannot start until after the UI has been fully updated.
                 posted = true
                 runOnUiThread {
-                    todoList.loadFromLines(lines)
-                    // Only overwrite the cache when file is authoritative (not dirty).
-                    if (!isDirty) persistTaskCache(lines)
-                    if (activeView != ActiveView.INBOX) refreshList()
-                    rebuildDrawer()
+                    // The user edited tasks while the file was being read: the loaded
+                    // content is stale, so keep local state (it is saved on stop/sync).
+                    val applied = mutationCount == mutationAtStart
+                    if (applied) {
+                        todoList.loadFromLines(lines)
+                        resetUndoHistory()
+                        // Only overwrite the cache when file is authoritative (not dirty).
+                        if (!isDirty) persistTaskCache(lines)
+                        if (activeView != ActiveView.INBOX) refreshList()
+                        rebuildDrawer()
+                    } else {
+                        DebugLog.d(this, "loadTodoFile: discarded — local edits during load")
+                    }
                     isLoading = false
-                    onLoaded?.invoke()
+                    onLoaded?.invoke(applied)
                 }
             } finally {
                 // Only clear isLoading here if we never posted to the UI thread
@@ -767,10 +793,35 @@ class MainActivity : Activity() {
         val lines = cached.split('\n').filter { it.isNotBlank() }
         if (lines.isEmpty()) return
         todoList.loadFromLines(lines)
+        resetUndoHistory()
         if (activeView != ActiveView.INBOX) refreshList()
     }
 
-    private fun markDirty() {
+    private fun resetUndoHistory() {
+        undoStack.clear()
+        lastLines = todoList.toLines()
+        invalidateOptionsMenu()
+    }
+
+    /** Restore the task list as it was before the most recent local change. */
+    private fun undoLast() {
+        val previous = undoStack.removeLastOrNull() ?: return
+        todoList.loadFromLines(previous)
+        lastLines = previous
+        pendingCommitMessage = "Undo"
+        markDirty(recordUndo = false)
+        refreshList()
+        Toast.makeText(this, R.string.undo_done, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun markDirty(recordUndo: Boolean = true) {
+        if (recordUndo) {
+            undoStack.addLast(lastLines)
+            if (undoStack.size > MAX_UNDO) undoStack.removeFirst()
+        }
+        lastLines = todoList.toLines()
+        invalidateOptionsMenu()
+        mutationCount++
         isDirty = true
         prefs.edit().putBoolean(Prefs.IS_DIRTY, true).apply()
         persistTaskCache(todoList.toLines())
